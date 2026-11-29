@@ -13,9 +13,19 @@ here=$(cd "$(dirname "$0")" && pwd)
 app="$here/app"
 GORAVEL_REF=${GORAVEL_REF:-v1.18.0}
 export APP_ENV=${APP_ENV:-local}
+# This generated app uses its own registered replacements, never an outer workspace.
+export GOWORK=off
 
 die() { echo "testbench: $*" >&2; exit 1; }
 json() { node -e "const j=require(process.argv[1]);console.log(process.argv[2].split('.').reduce((o,k)=>o?.[k],j)??'')" "$1" "$2"; }
+
+prepare() {
+	[ -f "$app/vitest.setup.ts" ] || cp "$here/vitest.setup.template.ts" "$app/vitest.setup.ts" || return 1
+	mkdir -p "$app/public" || return 1
+	[ -f "$app/public/site.webmanifest" ] || cp "$here/site.webmanifest" "$app/public/site.webmanifest" || return 1
+	node "$here/materialize.mjs" refresh "$app" || return 1
+	(cd "$app" && npm run types && npm run glyphs) || return 1
+}
 
 cmd=${1:-}; [ $# -gt 0 ] && shift
 case "$cmd" in
@@ -31,6 +41,9 @@ init)
 	else
 		(cd "$app" && go run "github.com/gorazana/core/cmd/gorazana@$version" install --version "$version")
 	fi
+	[ -f "$app/vitest.setup.ts" ] || cp "$here/vitest.setup.template.ts" "$app/vitest.setup.ts"
+	mkdir -p "$app/public"
+	[ -f "$app/public/site.webmanifest" ] || cp "$here/site.webmanifest" "$app/public/site.webmanifest"
 	cd "$app"
 	cp .env.example .env
 	printf 'node_modules/\n.env\nstorage/\npublic/build/\n' >> .gitignore
@@ -48,8 +61,7 @@ add)
 		mod=$(sed -n 's/^module //p' "$pkg/go.mod")
 		key=$(json "$pkg/module.json" key); group=$(json "$pkg/module.json" defaultGroup)
 		[ -n "$key" ] && [ -n "$group" ] || die "$pkg/module.json needs key and defaultGroup"
-		mkdir -p "$app/modules/$group"
-		ln -sfn "$pkg" "$app/modules/$group/$key"
+		node "$here/materialize.mjs" add "$app" "$pkg"
 		(cd "$app" && go mod edit -require="$mod@v0.0.0" -replace="$mod=$pkg")
 		alias="${key}module"
 		if ! grep -q "\"$mod\"" "$app/bootstrap/modules.go"; then
@@ -62,13 +74,22 @@ fs.writeFileSync(f,s)' "$app/bootstrap/modules.go" "$alias" "$mod"
 		fi
 		echo "linked $mod as modules/$group/$key"
 	done
-	cd "$app" && gofmt -w bootstrap/modules.go && go mod tidy && npm run types && npm run glyphs && go build -o /dev/null . && go run . artisan migrate
+	cd "$app"
+	gofmt -w bootstrap/modules.go
+	go mod tidy
+	prepare
+	go build -o /dev/null .
+	go run . artisan migrate
 	;;
 test)
 	[ $# -eq 1 ] || die "usage: ./testbench test <package checkout>"
-	pkg=$(cd "$1" && pwd); mod=$(sed -n 's/^module //p' "$pkg/go.mod")
+	pkg=$(cd "$1" && pwd)
+	node "$here/materialize.mjs" check "$app" "$pkg"
+	mod=$(sed -n 's/^module //p' "$pkg/go.mod")
 	key=$(json "$pkg/module.json" key); group=$(json "$pkg/module.json" defaultGroup)
+	prepare
 	cd "$app"
+	npm run build
 	appmod=$(sed -n 's/^module //p' go.mod)
 	go vet "$mod/..."
 	go test -count=1 "$mod/..."
@@ -79,9 +100,10 @@ test)
 		find "tests/packages/$key" -name '*.go' -exec sed -i "s#\"app/#\"$appmod/#g" {} +
 		go test -count=1 "./tests/packages/$key/..."
 	fi
-	npx vitest run "modules/$group/$key"
+	npx vitest run "modules/$group/$key" --maxWorkers="${TESTBENCH_WORKERS:-2}" --minWorkers=1
 	;;
 serve)
+	prepare
 	cd "$app" && npm run build && APP_HOST=127.0.0.1 APP_PORT=${APP_PORT:-3000} go run .
 	;;
 reset)

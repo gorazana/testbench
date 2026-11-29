@@ -1,0 +1,93 @@
+#!/bin/sh
+# Gorazana test bench: a bare Gorazana core application (Goravel 1.18) that
+# installs the package you are developing from its local checkout and runs
+# its Go, React and browser tests against the real core.
+#
+#   ./testbench init [--core <core checkout> | --version vX.Y.Z]
+#   ./testbench add <package checkout> [...]   # link packages (dependencies first)
+#   ./testbench test <package checkout>        # go test + vitest of that package
+#   ./testbench serve                          # run the app on 127.0.0.1:3000
+#   ./testbench reset                          # back to the bare core
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+app="$here/app"
+GORAVEL_REF=${GORAVEL_REF:-v1.18.0}
+export APP_ENV=${APP_ENV:-local}
+
+die() { echo "testbench: $*" >&2; exit 1; }
+json() { node -e "const j=require(process.argv[1]);console.log(process.argv[2].split('.').reduce((o,k)=>o?.[k],j)??'')" "$1" "$2"; }
+
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case "$cmd" in
+init)
+	core=""; version="latest"
+	while [ $# -gt 0 ]; do case "$1" in --core) core=$2; shift 2;; --version) version=$2; shift 2;; *) die "unknown option $1";; esac; done
+	[ -e "$app" ] && die "$app exists; run ./testbench reset or remove it"
+	git clone -q --depth 1 --branch "$GORAVEL_REF" https://github.com/goravel/goravel.git "$app"
+	rm -rf "$app/.git"
+	if [ -n "$core" ]; then
+		core=$(cd "$core" && pwd)
+		(cd "$core" && go run ./cmd/gorazana install --dir "$app" --replace "$core")
+	else
+		(cd "$app" && go run "github.com/gorazana/core/cmd/gorazana@$version" install --version "$version")
+	fi
+	cd "$app"
+	cp .env.example .env
+	printf 'node_modules/\n.env\nstorage/\npublic/build/\n' >> .gitignore
+	git init -q && git add -A && git -c user.name=testbench -c user.email=testbench@localhost commit -qm "bare core"
+	go run . artisan key:generate >/dev/null
+	go run . artisan migrate
+	npm ci --no-audit --no-fund
+	echo "Bare core ready in $app"
+	;;
+add)
+	[ -d "$app" ] || die "run ./testbench init first"
+	for pkg in "$@"; do
+		pkg=$(cd "$pkg" && pwd)
+		[ -f "$pkg/go.mod" ] && [ -f "$pkg/module.json" ] && [ -f "$pkg/module.go" ] || die "$pkg is not a Gorazana package (go.mod, module.json and module.go)"
+		mod=$(sed -n 's/^module //p' "$pkg/go.mod")
+		key=$(json "$pkg/module.json" key); group=$(json "$pkg/module.json" defaultGroup)
+		[ -n "$key" ] && [ -n "$group" ] || die "$pkg/module.json needs key and defaultGroup"
+		mkdir -p "$app/modules/$group"
+		ln -sfn "$pkg" "$app/modules/$group/$key"
+		(cd "$app" && go mod edit -require="$mod@v0.0.0" -replace="$mod=$pkg")
+		alias="${key}module"
+		if ! grep -q "\"$mod\"" "$app/bootstrap/modules.go"; then
+			node -e '
+const fs=require("fs");const [f,alias,mod]=process.argv.slice(1);let s=fs.readFileSync(f,"utf8")
+s=s.replace(/import \(\n/,`import (\n\t${alias} "${mod}"\n`)
+s=s.replace(/return \[\]module\.Module\{(\s*)\}/,"return []module.Module{\n\t}")
+s=s.replace(/(return \[\]module\.Module\{\n(?:\t\t.*\n)*)(\t\})/,`$1\t\t${alias}.Module(),\n$2`)
+fs.writeFileSync(f,s)' "$app/bootstrap/modules.go" "$alias" "$mod"
+		fi
+		echo "linked $mod as modules/$group/$key"
+	done
+	cd "$app" && gofmt -w bootstrap/modules.go && go mod tidy && npm run types && npm run glyphs && go build -o /dev/null . && go run . artisan migrate
+	;;
+test)
+	[ $# -eq 1 ] || die "usage: ./testbench test <package checkout>"
+	pkg=$(cd "$1" && pwd); mod=$(sed -n 's/^module //p' "$pkg/go.mod")
+	key=$(json "$pkg/module.json" key); group=$(json "$pkg/module.json" defaultGroup)
+	cd "$app"
+	appmod=$(sed -n 's/^module //p' go.mod)
+	go vet "$mod/..."
+	go test -count=1 "$mod/..."
+	# Feature tests boot this app: copy them in with the app's module path.
+	if [ -d "$pkg/_testbench" ]; then
+		rm -rf "tests/packages/$key"; mkdir -p "tests/packages/$key"
+		cp -R "$pkg/_testbench/." "tests/packages/$key/"
+		find "tests/packages/$key" -name '*.go' -exec sed -i "s#\"app/#\"$appmod/#g" {} +
+		go test -count=1 "./tests/packages/$key/..."
+	fi
+	npx vitest run "modules/$group/$key"
+	;;
+serve)
+	cd "$app" && npm run build && APP_HOST=127.0.0.1 APP_PORT=${APP_PORT:-3000} go run .
+	;;
+reset)
+	rm -rf "$app"; echo "removed $app; run ./testbench init"
+	;;
+*)
+	sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2
+	;;
+esac

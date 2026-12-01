@@ -1,5 +1,12 @@
 # Gorazana test bench
 
+> **Archival notice:** The maintained implementation is
+> [`github.com/gorazana/core/testbench`](https://github.com/gorazana/core/tree/main/testbench),
+> available through `gorazana testbench` (`init`, `add`, `test`, `serve`, `reset`).
+> Follow [Core's bench guide](https://github.com/gorazana/core/blob/main/README.md#test-on-a-bench)
+> for current package development. This repository is retained for historical
+> reference; the instructions below describe the legacy `./testbench` scripts.
+
 A bare Gorazana core application (Goravel 1.18 plus `gorazana/core`, no
 modules) for developing and testing one package against the real core.
 
